@@ -52,9 +52,26 @@ GENERATION PARAMETERS:
   --max-tokens  max new tokens to generate (default 8192 ≈ 15s audio)
   --seed        random seed for reproducibility
 
+VOICE CLONING (zero-shot):
+  Requires the pretrained model (~6 GB, separate from the default finetune model)
+  and a reference WAV file with a verbatim transcript:
+
+    python orpheus_tts.py "Say this in my voice." \
+        --ref-audio vivian.wav --ref-text "Hello, my name is Vivian." --play
+
+  The pretrained model is selected automatically when --ref-audio is used.
+  Override with:  --model canopylabs/orpheus-3b-0.1-pretrained
+
+  TIPS:
+    - 5-20 second reference clip works best; clear speech, minimal noise.
+    - Emotion tags still work in the target text.
+    - Results are somewhat variable; try different --seed values.
+    - Longer reference clips give more reliable cloning.
+
 MODELS:
-  canopylabs/orpheus-tts-0.1-finetune-prod  (default, best for tags)
+  canopylabs/orpheus-tts-0.1-finetune-prod  (default, best for emotion tags)
   canopylabs/orpheus-3b-0.1-ft              (alternate; requires HF agreement)
+  canopylabs/orpheus-3b-0.1-pretrained      (required for voice cloning)
 """
 
 import argparse
@@ -80,6 +97,7 @@ _LOCAL_MODEL = os.path.join(ROOT_DIR, "model")
 # use it directly. Otherwise fall back to HF IDs and let transformers use its cache.
 DEFAULT_MODEL   = _LOCAL_MODEL if os.path.isdir(_LOCAL_MODEL) else "canopylabs/orpheus-tts-0.1-finetune-prod"
 TOKENIZER_MODEL = _LOCAL_MODEL if os.path.isdir(_LOCAL_MODEL) else "canopylabs/orpheus-3b-0.1-pretrained"
+PRETRAINED_MODEL_ID = "canopylabs/orpheus-3b-0.1-pretrained"
 SNAC_MODEL_ID = "hubertsiuzdak/snac_24khz"
 DEFAULT_VOICE = "tara"
 VOICES = ["tara", "leah", "jess", "leo", "dan", "mia", "zac", "zoe"]
@@ -97,6 +115,7 @@ STOP_TOKEN_IDS = [128258, 128009, 128001]
 _llm = None
 _tokenizer = None
 _snac = None
+_loaded_model_id: str | None = None
 
 
 def _check_transformers() -> None:
@@ -113,10 +132,15 @@ def _check_transformers() -> None:
 
 
 def _load_models(model_id: str) -> tuple:
-    global _llm, _tokenizer, _snac
+    global _llm, _tokenizer, _snac, _loaded_model_id
 
-    if _llm is not None:
+    if _llm is not None and _loaded_model_id == model_id:
         return _llm, _tokenizer, _snac
+
+    # Switching to a different model — unload the cached LLM.
+    _llm = None
+    _tokenizer = None
+    # _snac is model-agnostic; keep it if already loaded.
 
     _check_transformers()
     from transformers import AutoModelForCausalLM, AutoTokenizer
@@ -178,6 +202,7 @@ def _load_models(model_id: str) -> tuple:
         pass
 
     print("  Models loaded.\n")
+    _loaded_model_id = model_id
     return _llm, _tokenizer, _snac
 
 
@@ -228,6 +253,62 @@ def _decode_audio_tokens(audio_ids: list, snac_model, device: str) -> np.ndarray
     return audio_hat.squeeze().cpu().float().numpy()
 
 
+def _load_audio(path: str) -> np.ndarray:
+    """Load an audio file and return a float32 mono array resampled to 24 kHz."""
+    try:
+        import librosa
+    except ImportError:
+        raise ImportError(
+            "librosa is required for voice cloning.\n"
+            "  Run:  pip install librosa"
+        )
+    audio, _sr = librosa.load(path, sr=SAMPLE_RATE, mono=True)
+    return audio.astype(np.float32)
+
+
+def _encode_audio(audio: np.ndarray, snac_model, device: str) -> list:
+    """Encode a float32 mono 24 kHz array into a list of Orpheus audio token IDs."""
+    waveform = torch.from_numpy(audio).unsqueeze(0).unsqueeze(0).to(torch.float32).to(device)
+    with torch.inference_mode():
+        codes = snac_model.encode(waveform)  # list of 3 code tensors: [CB0, CB1, CB2]
+    audio_ids = []
+    for i in range(codes[0].shape[1]):
+        audio_ids.append(codes[0][0][i].item()           + AUDIO_TOKEN_BASE)
+        audio_ids.append(codes[1][0][2 * i].item()       + AUDIO_TOKEN_BASE + 4096)
+        audio_ids.append(codes[2][0][4 * i].item()       + AUDIO_TOKEN_BASE + 2 * 4096)
+        audio_ids.append(codes[2][0][4 * i + 1].item()   + AUDIO_TOKEN_BASE + 3 * 4096)
+        audio_ids.append(codes[1][0][2 * i + 1].item()   + AUDIO_TOKEN_BASE + 4 * 4096)
+        audio_ids.append(codes[2][0][4 * i + 2].item()   + AUDIO_TOKEN_BASE + 5 * 4096)
+        audio_ids.append(codes[2][0][4 * i + 3].item()   + AUDIO_TOKEN_BASE + 6 * 4096)
+    return audio_ids
+
+
+def _format_prompt_clone(
+    ref_text: str, ref_audio_ids: list, target_text: str, tokenizer
+) -> torch.Tensor:
+    """Build the conditioned prompt for zero-shot voice cloning (pretrained model).
+
+    Prompt structure (discovered via community experimentation, issue #6):
+      [target_ids] <ct3> [ref_text_ids] <eot><ct4><ct5><ct1>
+      [ref_audio_token_ids] <ct2><ct6> <ct3> [target_ids] <eot><ct4><ct5><ct1>
+
+    The leading target_ids act as a warmup that anchors the generation to the
+    target text rather than a continuation of the reference transcription.
+    """
+    start   = torch.tensor([[128259]], dtype=torch.int64)                     # <custom_token_3>
+    end     = torch.tensor([[128009, 128260, 128261, 128257]], dtype=torch.int64)  # eot+ct4+ct5+ct1
+    final   = torch.tensor([[128258, 128262]], dtype=torch.int64)             # end-of-audio + ct6
+
+    ref_ids    = tokenizer(ref_text,    return_tensors="pt").input_ids
+    target_ids = tokenizer(target_text, return_tensors="pt").input_ids
+    audio_t    = torch.tensor([ref_audio_ids], dtype=torch.int64)
+
+    return torch.cat(
+        [target_ids, start, ref_ids, end, audio_t, final, start, target_ids, end],
+        dim=1,
+    )
+
+
 def _generate(
     text: str,
     voice: str,
@@ -237,6 +318,8 @@ def _generate(
     max_tokens: int,
     seed: int | None,
     model_id: str,
+    ref_audio: str | None = None,
+    ref_text: str | None = None,
 ) -> np.ndarray:
     device = "cuda" if torch.cuda.is_available() else "cpu"
 
@@ -249,7 +332,14 @@ def _generate(
             torch.cuda.manual_seed_all(seed)
 
     llm, tokenizer, snac = _load_models(model_id)
-    input_ids = _format_prompt(text, voice, tokenizer).to(device)
+    if ref_audio and ref_text:
+        print(f"  Encoding reference audio: {ref_audio}")
+        ref_arr = _load_audio(ref_audio)
+        ref_ids = _encode_audio(ref_arr, snac, device)
+        print(f"  Reference: {len(ref_ids) // 7} frames ({len(ref_ids)} tokens)")
+        input_ids = _format_prompt_clone(ref_text, ref_ids, text, tokenizer).to(device)
+    else:
+        input_ids = _format_prompt(text, voice, tokenizer).to(device)
     # Explicit ones mask suppresses the attention_mask/pad_token warnings
     attention_mask = torch.ones_like(input_ids)
 
@@ -313,6 +403,8 @@ def _run_once(args) -> None:
         max_tokens=args.max_tokens,
         seed=args.seed,
         model_id=args.model,
+        ref_audio=args.ref_audio,
+        ref_text=args.ref_text,
     )
     _save(audio, args.out)
     print(f"  Generated in {time.time() - t0:.1f}s")
@@ -327,8 +419,12 @@ def _run_interactive(args) -> None:
     print("  Tip: place tags AFTER the phrase, e.g. 'That is funny! <laugh>'")
     print("  Commands:  /voice <name>   /temp <value>   /top-p <value>")
     print("             /seed <n>       /noseed         /play  /noplay")
+    print("             /refaudio PATH  /reftext TEXT   /noclone")
     print("             /quit")
     print(f"  Current voice: {args.voice}")
+    if args.ref_audio:
+        print(f"  Clone ref:     {args.ref_audio}")
+        print(f"  Clone text:    {args.ref_text or '(not set)'}")
     print()
 
     voice = args.voice
@@ -338,6 +434,8 @@ def _run_interactive(args) -> None:
     max_tokens = args.max_tokens
     seed = args.seed
     play = args.play
+    ref_audio = args.ref_audio
+    ref_text = args.ref_text
 
     _load_models(args.model)
 
@@ -391,6 +489,22 @@ def _run_interactive(args) -> None:
             elif cmd == "/noplay":
                 play = False
                 print("  playback disabled")
+            elif cmd == "/refaudio":
+                if val:
+                    ref_audio = val
+                    print(f"  ref_audio -> {ref_audio}")
+                else:
+                    print("  Usage: /refaudio <path>")
+            elif cmd == "/reftext":
+                if val:
+                    ref_text = val
+                    print(f"  ref_text -> {ref_text}")
+                else:
+                    print("  Usage: /reftext <text>")
+            elif cmd == "/noclone":
+                ref_audio = None
+                ref_text = None
+                print("  voice cloning disabled")
             else:
                 print(f"  Unknown command: {cmd}")
             continue
@@ -406,6 +520,8 @@ def _run_interactive(args) -> None:
                 max_tokens=max_tokens,
                 seed=seed,
                 model_id=args.model,
+                ref_audio=ref_audio,
+                ref_text=ref_text,
             )
             _save(audio, args.out)
             print(f"  Generated in {time.time() - t0:.1f}s")
@@ -440,8 +556,20 @@ def main() -> None:
                         help="Random seed for reproducibility")
     parser.add_argument("--model", default=DEFAULT_MODEL, metavar="MODEL_ID",
                         help=f"HuggingFace model ID (default: {DEFAULT_MODEL})")
+    parser.add_argument("--ref-audio", metavar="FILE", dest="ref_audio", default=None,
+                        help="Reference WAV for zero-shot voice cloning (auto-selects pretrained model)")
+    parser.add_argument("--ref-text", metavar="TEXT", dest="ref_text", default=None,
+                        help="Verbatim transcript of the reference audio (required with --ref-audio)")
 
     args = parser.parse_args()
+
+    if args.ref_audio:
+        # Auto-select pretrained model for cloning unless user explicitly passed --model
+        if args.model == DEFAULT_MODEL:
+            args.model = PRETRAINED_MODEL_ID
+            print(f"  (Voice cloning: auto-selected {PRETRAINED_MODEL_ID})")
+        if not args.ref_text:
+            print("  WARNING: --ref-audio given without --ref-text.  Cloning needs both.", file=sys.stderr)
 
     if not args.interactive and not args.text:
         parser.print_help()

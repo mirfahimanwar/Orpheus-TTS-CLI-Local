@@ -5,20 +5,20 @@
 # What it does:
 #   1. Creates a Python virtual environment
 #   2. Installs PyTorch with CUDA 12.8
-#   3. Installs orpheus-tts (canopylabs) + snac audio codec
-#   4. Installs sounddevice for --play support
+#   3. Installs snac audio codec, transformers, accelerate, and extras
+#   4. Installs sounddevice (--play) and librosa (--ref-audio voice cloning)
 #
 # Requirements:
 #   - Python 3.10+
 #   - NVIDIA GPU + CUDA 12.8 drivers (nvidia-smi should show CUDA 12.8)
 #
-# Model downloaded automatically on first run (~6 GB):
-#   canopylabs/orpheus-3b-0.1-ft  (default, best quality)
-#   canopylabs/orpheus-3b-0.1-pretrain  (base, less constrained)
+# Models downloaded automatically on first use (~6 GB each):
+#   canopylabs/orpheus-tts-0.1-finetune-prod  (default -- emotion tags, named voices)
+#   canopylabs/orpheus-3b-0.1-pretrained      (auto-selected for --ref-audio voice cloning)
 #
 # Emotion tags (place inline at the point the emotion occurs):
-#   [laughs]  [sighs]  [gasps]  [cries]  [clears throat]
-#   [sniffs]  [mumbles]  [groans]  [whistles]  [sobs]  [yawns]
+#   <laugh>  <chuckle>  <sigh>  <cough>  <sniffle>
+#   <groan>  <yawn>  <gasp>  <giggle>
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
@@ -51,8 +51,8 @@ if ($LASTEXITCODE -ne 0) { throw "PyTorch install failed" }
 # transformers + accelerate enable local inference without vllm.
 # If `pip install orpheus-tts` fails (package not yet on PyPI), try:
 #   pip install git+https://github.com/canopylabs/orpheus-tts
-Write-Host "[3/4] Installing orpheus-tts, snac, transformers, and extras..." -ForegroundColor Cyan
-& $PIP install snac huggingface-hub soundfile numpy transformers accelerate
+Write-Host "[3/4] Installing snac, transformers, and extras..." -ForegroundColor Cyan
+& $PIP install snac huggingface-hub soundfile numpy transformers accelerate librosa
 if ($LASTEXITCODE -ne 0) { throw "Core package install failed" }
 
 # ── 4. Install extras ─────────────────────────────────────────────────────────
@@ -76,6 +76,7 @@ Write-Host '  python orpheus_tts.py "Hello there, nice to meet you."'
 Write-Host '  python orpheus_tts.py "That is hilarious! <laugh> I cannot believe it." --play'
 Write-Host '  python orpheus_tts.py --interactive'
 Write-Host '  python orpheus_tts.py "I cannot do this anymore. <sigh> It hurts." --voice leah --play'
+Write-Host '  python orpheus_tts.py "Say this in my voice." --ref-audio ref.wav --ref-text "verbatim transcript" --play'
 Write-Host ""
 Write-Host "Voices: tara (default), leah, jess, zoe  (female)" -ForegroundColor DarkGray
 Write-Host "        leo, dan, mia, zac                 (male)"  -ForegroundColor DarkGray
@@ -85,6 +86,7 @@ Write-Host "  <laugh>  <chuckle>  <sigh>  <cough>  <sniffle>" -ForegroundColor D
 Write-Host "  <groan>  <yawn>  <gasp>  <giggle>" -ForegroundColor DarkGray
 Write-Host ""
 Write-Host "Note: First run downloads ~6 GB from HuggingFace (cached, only downloaded once)." -ForegroundColor DarkGray
+Write-Host "      Voice cloning (--ref-audio) downloads a second ~6 GB pretrained model on first use." -ForegroundColor DarkGray
 Write-Host "      If model is gated (403 error), run first:  hf auth login" -ForegroundColor DarkGray
 Write-Host "      If you have connection issues, download manually:" -ForegroundColor DarkGray
 Write-Host "        hf download canopylabs/orpheus-tts-0.1-finetune-prod --local-dir .\model" -ForegroundColor DarkGray

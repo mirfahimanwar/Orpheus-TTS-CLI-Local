@@ -98,6 +98,38 @@ Chain tags for stronger expression:
 
 ---
 
+## Voice Cloning (Zero-Shot)
+
+Clone a voice from a short WAV file — no training needed.  
+Requires `librosa` (`pip install librosa`) and an internet connection the first time (downloads the ~6 GB pretrained model separately from the default finetune model).
+
+```powershell
+# One-shot
+python orpheus_tts.py "Say this in my voice!" `
+    --ref-audio vivian.wav `
+    --ref-text "Hello, my name is Vivian, and I am your assistant." `
+    --play
+
+# Interactive — load cloning reference at startup
+python orpheus_tts.py --interactive `
+    --ref-audio vivian.wav `
+    --ref-text "Hello, my name is Vivian."
+```
+
+`--ref-audio` automatically selects `canopylabs/orpheus-3b-0.1-pretrained`. Override with `--model` if needed.
+
+### Tips for best results
+
+| Factor | Recommendation |
+|---|---|
+| Clip length | 5–20 seconds; longer = more reliable |
+| Audio quality | Clean, minimal background noise |
+| Transcript accuracy | Must match the audio **verbatim** |
+| Variability | Results vary between runs — try `--seed 1`, `--seed 2`, etc. |
+| Temperature | `--temp 0.5` gives more stable cloning |
+
+---
+
 ## Full CLI Reference
 
 ```
@@ -116,6 +148,9 @@ Voice & model:
                      Options: tara leah jess zoe leo dan mia zac
   --model MODEL_ID   HuggingFace model ID
                      (default: canopylabs/orpheus-tts-0.1-finetune-prod)
+  --ref-audio FILE   Reference WAV for zero-shot voice cloning
+                     (auto-selects canopylabs/orpheus-3b-0.1-pretrained)
+  --ref-text TEXT    Verbatim transcript of the reference audio
 
 Generation:
   --temp T           Sampling temperature (default: 0.6)
@@ -139,6 +174,9 @@ Mode:
 /noseed          Clear seed
 /play            Enable auto-play
 /noplay          Disable auto-play
+/refaudio PATH   Set reference audio for voice cloning
+/reftext TEXT    Set reference transcript
+/noclone         Disable cloning, revert to named voice
 /quit            Exit
 ```
 
